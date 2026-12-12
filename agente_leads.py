@@ -1488,9 +1488,12 @@ def ejecutar_agente():
                     f"país: {pais[1] if isinstance(pais, (list, tuple)) and len(pais) > 1 else 'sin país'}). "
                     "No se realizó búsqueda ni se modificaron datos. Pasa a Revisar para revisión manual."
                 )
-                models.execute_kw(ODOO_DB, uid, ODOO_API_KEY, 'crm.lead', 'write', [[lead['id']], {'stage_id': ID_ETAPA_REVISAR}])
-                registrar_nota(models, uid, lead['id'], nota)
-                marcar_color(models, uid, lead['id'], COLOR_FUERA_ALCANCE)
+                if DRY_RUN:
+                    print("MODO PRUEBA: no se modifica Odoo. Acción propuesta: pasar a Revisar por ubicación fuera de alcance.", flush=True)
+                else:
+                    models.execute_kw(ODOO_DB, uid, ODOO_API_KEY, 'crm.lead', 'write', [[lead['id']], {'stage_id': ID_ETAPA_REVISAR}])
+                    registrar_nota(models, uid, lead['id'], nota)
+                    marcar_color(models, uid, lead['id'], COLOR_FUERA_ALCANCE)
                 procesados += 1
                 fuera_alcance += 1
                 a_revisar += 1
