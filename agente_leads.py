@@ -1418,7 +1418,13 @@ def ejecutar_agente():
 
     # Un lead que sigue en Prospectos (por ejemplo, porque dio error) se vuelve a revisar
     # si nunca se auditó o pasaron las horas de espera.
-    todos_los_leads = [l for l in todos_los_leads if ultima_auditoria.get(l['id'], '') < limite_pendientes]
+    limite_email = (datetime.now(timezone.utc) - timedelta(hours=168)).strftime('%Y-%m-%d %H:%M:%S')
+    todos_los_leads = [
+        l for l in todos_los_leads
+        if (
+            ultima_auditoria.get(l['id'], '') < (limite_email if l.get('_solo_enriquecer') else limite_pendientes)
+        )
+    ]
 
     if SOLO_IDS:
         todos_los_leads = [l for l in todos_los_leads if l['id'] in SOLO_IDS]
