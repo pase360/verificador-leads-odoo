@@ -1432,7 +1432,8 @@ def ejecutar_agente():
     # Primero los nunca auditados; luego los auditados hace más tiempo.
     todos_los_leads.sort(key=lambda lead: (ultima_auditoria.get(lead['id'], ''), lead['id']))
 
-    leads = todos_los_leads if not MAX_LEADS_POR_EJECUCION else todos_los_leads[:MAX_LEADS_POR_EJECUCION]
+    limite_corrida = 10 if DRY_RUN else MAX_LEADS_POR_EJECUCION
+    leads = todos_los_leads if not limite_corrida else todos_los_leads[:limite_corrida]
 
     # Nombres de etiquetas (COMERCIO / GENERADOR): solo se leen, nunca se escriben.
     ids_tags = sorted({t for l in leads for t in (l.get('tag_ids') or [])})
