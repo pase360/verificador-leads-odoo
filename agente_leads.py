@@ -21,6 +21,7 @@ ODOO_DB = os.environ["ODOO_DB"]
 ODOO_USER = os.environ["ODOO_USER"]
 ODOO_API_KEY = os.environ["ODOO_API_KEY"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 
 ID_ETAPA_PROSPECTOS = 5  # Prospectos por Controlar: única etapa que se revisa
 ID_ETAPA_CHEQUEADO = 7   # Chequeado: solo reciben leads VERDES (verificados)
@@ -459,11 +460,26 @@ def limpiar_formato_celular(numero):
 
 def email_util(email):
     e = (email or '').lower().strip(".,;:()[]{}<>'\"")
-    if not e or e.endswith(('.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.js', '.css')):
+    if not e or any(x in e for x in (
+        'no encontrado', 'no disponible', 'sin email', 'sin correo',
+        'nombre@', 'ejemplo@', 'usuario@', 'tunegocio@', 'tuempresa@',
+        'tucorreo@', 'email@', 'test@', 'prueba@', 'example.com',
+        'domain.com', 'correo.com'
+    )):
+        return ''
+    if e.endswith(('.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.js', '.css')):
         return ''
     if any(x in e for x in EMAILS_BASURA):
         return ''
-    dominio = e.split('@')[-1]
+    if e.count('@') != 1:
+        return ''
+    local, _, dominio = e.partition('@')
+    if not local or len(local) > 64 or not dominio or '.' not in dominio:
+        return ''
+    if len(local) < 2 or '..' in e or dominio.startswith('.') or dominio.endswith('.'):
+        return ''
+    if not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}', dominio):
+        return ''
     if any(d in dominio for d in DOMINIOS_DIRECTORIO):
         return ''
     if dominio_extranjero(dominio):
@@ -1336,6 +1352,7 @@ def reclasificar_revisar(aplicar=False):
 def ejecutar_agente():
     if not ID_ETAPA_REVISAR:
         raise SystemExit("Falta configurar ID_ETAPA_REVISAR (el número de la etapa 'Revisar' en Odoo). No se hizo ningún cambio.")
+    print("MODO PRUEBA ACTIVADO: " + ("NO se escribirán cambios en Odoo." if DRY_RUN else "se permiten escrituras."), flush=True)
 
     print("Conectando a Odoo...", flush=True)
     uid, models = conectar_odoo()
@@ -1353,6 +1370,21 @@ def ejecutar_agente():
         [[['stage_id', '=', id_prospectos]]],
         {'fields': campos, 'limit': 10000, 'order': 'id asc'}
     )
+    # Enriquecimiento persistente: volver a buscar email en Chequeado y Revisar,
+    # sin tocar etapa, teléfono ni color. Solo leads que todavía no tienen email.
+    leads_sin_email = models.execute_kw(
+        ODOO_DB, uid, ODOO_API_KEY, 'crm.lead', 'search_read',
+        [[['stage_id', 'in', [ID_ETAPA_CHEQUEADO, ID_ETAPA_REVISAR]],
+          '|', ['email_from', '=', False], ['email_from', '=', '']]],
+        {'fields': campos, 'limit': 10000, 'order': 'id asc'}
+    )
+    ids_enriquecimiento = {l['id'] for l in leads_sin_email}
+    for l in leads_sin_email:
+        l['_solo_enriquecer'] = True
+    for l in todos_los_leads:
+        l['_solo_enriquecer'] = False
+    ids_vistos = {l['id'] for l in todos_los_leads}
+    todos_los_leads.extend(l for l in leads_sin_email if l['id'] not in ids_vistos)
 
     # Las notas de "no devolvió evidencia suficiente" son fallas del buscador, no auditorías reales:
     # no cuentan como revisión hecha.
@@ -1381,7 +1413,8 @@ def ejecutar_agente():
 
     limite_pendientes = (datetime.now(timezone.utc) - timedelta(hours=HORAS_REINTENTO_PENDIENTES)).strftime('%Y-%m-%d %H:%M:%S')
 
-    en_prospectos = len(todos_los_leads)
+    en_prospectos = sum(1 for l in todos_los_leads if not l.get('_solo_enriquecer'))
+    en_enriquecimiento = sum(1 for l in todos_los_leads if l.get('_solo_enriquecer'))
 
     # Un lead que sigue en Prospectos (por ejemplo, porque dio error) se vuelve a revisar
     # si nunca se auditó o pasaron las horas de espera.
@@ -1408,7 +1441,7 @@ def ejecutar_agente():
         lead['_etiquetas'] = ' / '.join(nombres_tags.get(t, '') for t in (lead.get('tag_ids') or []) if nombres_tags.get(t))
 
     print(
-        f"En Prospectos: {en_prospectos} | Les toca revisión ahora: {len(todos_los_leads)} | "
+        f"En Prospectos: {en_prospectos} | Enriquecimiento sin email: {en_enriquecimiento} | Les toca revisión ahora: {len(todos_los_leads)} | "
         f"Lote de esta corrida: {len(leads)} | "
         f"Tiempo máximo: {TIEMPO_MAXIMO_SEGUNDOS // 60} min | Modelo: {MODELO_GEMINI}.",
         flush=True
@@ -1555,8 +1588,13 @@ def ejecutar_agente():
             valores_actualizar['phone'] = con_prefijo_mas(telefono_confirmado[0])
             if telefono_actual:
                 extra_nota.append(f"El teléfono anterior era {telefono_actual}.")
-        # Verificado -> Chequeado (verde); no verificado -> Revisar (revisión manual).
-        valores_actualizar['stage_id'] = ID_ETAPA_CHEQUEADO if pasa_a_chequeado else ID_ETAPA_REVISAR
+        # Los leads ya Chequeados/Revisar solo reciben un email verificado:
+        # nunca se les cambia etapa, teléfono ni color durante el enriquecimiento.
+        if lead.get('_solo_enriquecer'):
+            valores_actualizar.pop('phone', None)
+        else:
+            # Verificado -> Chequeado (verde); no verificado -> Revisar.
+            valores_actualizar['stage_id'] = ID_ETAPA_CHEQUEADO if pasa_a_chequeado else ID_ETAPA_REVISAR
 
         if aprobado_final:
             partes_nota.append("APROBADO (verde): contacto verificado con evidencia. Pasa a Chequeado.")
@@ -1604,10 +1642,23 @@ def ejecutar_agente():
             flush=True
         )
 
-        models.execute_kw(ODOO_DB, uid, ODOO_API_KEY, 'crm.lead', 'write', [[lead['id']], valores_actualizar])
-
-        registrar_nota(models, uid, lead['id'], "Agente de Verificación: " + " ".join(partes_nota))
-        marcar_color(models, uid, lead['id'], COLOR_APROBADO if aprobado_final else (COLOR_DATO_GOOGLE_MAPS if via_google_maps else COLOR_PENDIENTE))
+        if lead.get('_solo_enriquecer'):
+            partes_nota = []
+            if email_confirmado:
+                partes_nota.append(f"EMAIL ENRIQUECIDO: {email_confirmado[0]} (fuente: {email_confirmado[1] or 'resultado de búsqueda'}).")
+            elif evidencia['candidatos']:
+                partes_nota.append("Se encontraron posibles emails, pero no alcanzaron evidencia suficiente: " +
+                                   "; ".join(f"{e} ({u or 'fuente sin URL'})" for e, u in evidencia['candidatos']) + ".")
+            else:
+                partes_nota.append("Se volvió a buscar email y no se encontró uno con evidencia suficiente. El campo permanece vacío.")
+        if DRY_RUN:
+            print("MODO PRUEBA: no se modifica Odoo. Cambios propuestos: " + repr(valores_actualizar), flush=True)
+        else:
+            if valores_actualizar:
+                models.execute_kw(ODOO_DB, uid, ODOO_API_KEY, 'crm.lead', 'write', [[lead['id']], valores_actualizar])
+            registrar_nota(models, uid, lead['id'], "Agente de Verificación: " + " ".join(partes_nota))
+            if not lead.get('_solo_enriquecer'):
+                marcar_color(models, uid, lead['id'], COLOR_APROBADO if aprobado_final else (COLOR_DATO_GOOGLE_MAPS if via_google_maps else COLOR_PENDIENTE))
 
         procesados += 1
         if aprobado_final:
