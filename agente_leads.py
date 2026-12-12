@@ -1358,7 +1358,7 @@ def ejecutar_agente():
     uid, models = conectar_odoo()
 
     # Regla de las etapas:
-    #   - Solo se revisan los leads que están en Prospectos. Chequeado y Revisar no se tocan.
+    #   - Se revisan Prospectos y se recuperan Revisar. Chequeado/Nuevo/Nuevo WhatsApp no se tocan.
     #   - Verificado -> Chequeado (verde).
     #   - No verificado o fuera de Córdoba Capital -> Revisar (para revisión manual).
     # Las etiquetas nunca se modifican y no se crean leads nuevos.
@@ -1370,21 +1370,19 @@ def ejecutar_agente():
         [[['stage_id', '=', id_prospectos]]],
         {'fields': campos, 'limit': 10000, 'order': 'id asc'}
     )
-    # Enriquecimiento persistente: volver a buscar email en Chequeado y Revisar,
-    # sin tocar etapa, teléfono ni color. Solo leads que todavía no tienen email.
-    leads_sin_email = models.execute_kw(
+    # Solo se recuperan leads de Revisar. Nunca consultar Chequeado,
+    # Nuevo ni Nuevo WhatsApp: esos ya salieron del circuito de prospectos.
+    leads_revisar = models.execute_kw(
         ODOO_DB, uid, ODOO_API_KEY, 'crm.lead', 'search_read',
-        [[['stage_id', 'in', [ID_ETAPA_CHEQUEADO, ID_ETAPA_REVISAR]],
-          '|', ['email_from', '=', False], ['email_from', '=', '']]],
+        [[['stage_id', '=', ID_ETAPA_REVISAR]]],
         {'fields': campos, 'limit': 10000, 'order': 'id asc'}
     )
-    ids_enriquecimiento = {l['id'] for l in leads_sin_email}
-    for l in leads_sin_email:
+    for l in leads_revisar:
         l['_solo_enriquecer'] = True
     for l in todos_los_leads:
         l['_solo_enriquecer'] = False
     ids_vistos = {l['id'] for l in todos_los_leads}
-    todos_los_leads.extend(l for l in leads_sin_email if l['id'] not in ids_vistos)
+    todos_los_leads.extend(l for l in leads_revisar if l['id'] not in ids_vistos)
 
     # Las notas de "no devolvió evidencia suficiente" son fallas del buscador, no auditorías reales:
     # no cuentan como revisión hecha.
@@ -1414,7 +1412,7 @@ def ejecutar_agente():
     limite_pendientes = (datetime.now(timezone.utc) - timedelta(hours=HORAS_REINTENTO_PENDIENTES)).strftime('%Y-%m-%d %H:%M:%S')
 
     en_prospectos = sum(1 for l in todos_los_leads if not l.get('_solo_enriquecer'))
-    en_enriquecimiento = sum(1 for l in todos_los_leads if l.get('_solo_enriquecer'))
+    en_revision_anterior = sum(1 for l in todos_los_leads if l.get('_solo_enriquecer'))
 
     # Un lead que sigue en Prospectos (por ejemplo, porque dio error) se vuelve a revisar
     # si nunca se auditó o pasaron las horas de espera.
@@ -1432,7 +1430,7 @@ def ejecutar_agente():
     # Primero los nunca auditados; luego los auditados hace más tiempo.
     todos_los_leads.sort(key=lambda lead: (ultima_auditoria.get(lead['id'], ''), lead['id']))
 
-    limite_corrida = 10 if DRY_RUN else MAX_LEADS_POR_EJECUCION
+    limite_corrida = MAX_LEADS_POR_EJECUCION
     leads = todos_los_leads if not limite_corrida else todos_los_leads[:limite_corrida]
 
     # Nombres de etiquetas (COMERCIO / GENERADOR): solo se leen, nunca se escriben.
@@ -1448,7 +1446,7 @@ def ejecutar_agente():
         lead['_etiquetas'] = ' / '.join(nombres_tags.get(t, '') for t in (lead.get('tag_ids') or []) if nombres_tags.get(t))
 
     print(
-        f"En Prospectos: {en_prospectos} | Enriquecimiento sin email: {en_enriquecimiento} | Les toca revisión ahora: {len(todos_los_leads)} | "
+        f"En Prospectos: {en_prospectos} | Recuperados de Revisar: {en_revision_anterior} | Les toca revisión ahora: {len(todos_los_leads)} | "
         f"Lote de esta corrida: {len(leads)} | "
         f"Tiempo máximo: {TIEMPO_MAXIMO_SEGUNDOS // 60} min | Modelo: {MODELO_GEMINI}.",
         flush=True
@@ -1527,7 +1525,8 @@ def ejecutar_agente():
                 fallas_busqueda += 1
                 sin_buscador_seguidos += 1
                 print(f"BUSQUEDA SIN RESULTADOS ({sin_buscador_seguidos}/{MAX_SIN_BUSCADOR_SEGUIDOS}). El lead no se modifica: {e}", flush=True)
-                registrar_nota(models, uid, lead['id'], f"Agente de Verificación: la búsqueda no devolvió evidencia suficiente (intento {intentos_previos + 1}). El lead no se modificó y se reintentará en la próxima corrida.")
+                if not DRY_RUN:
+                    registrar_nota(models, uid, lead['id'], f"Agente de Verificación: la búsqueda no devolvió evidencia suficiente (intento {intentos_previos + 1}). El lead no se modificó y se reintentará en la próxima corrida.")
                 if sin_buscador_seguidos >= MAX_SIN_BUSCADOR_SEGUIDOS:
                     motivo_corte = (
                         f"BUSCADOR BLOQUEADO: {MAX_SIN_BUSCADOR_SEGUIDOS} leads seguidos sin ningún resultado. "
@@ -1546,7 +1545,8 @@ def ejecutar_agente():
             break
         except Exception as e:
             nota_error = f"Agente de Verificación: PENDIENTE. Error durante la auditoría; no se modificaron los datos: {e}"
-            registrar_nota(models, uid, lead['id'], nota_error)
+            if not DRY_RUN:
+                registrar_nota(models, uid, lead['id'], nota_error)
             print(f"Error en lead {lead['id']}; queda como estaba y se continúa: {e}", flush=True)
             pendientes += 1
             continue
