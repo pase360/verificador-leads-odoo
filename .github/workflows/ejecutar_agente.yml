@@ -1,6 +1,9 @@
 name: Agente Verificador de Leads Odoo
 
 on:
+  push:
+    branches:
+      - main
   schedule:
     # 4 corridas por dia (UTC 00, 06, 12, 18).
     - cron: '0 0,6,12,18 * * *'
@@ -38,5 +41,5 @@ jobs:
           ODOO_USER: ${{ secrets.ODOO_USER }}
           ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.prueba == 'true' && '1' || '0' }}
+          DRY_RUN: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.prueba == 'true')) && '1' || '0' }}
         run: python agente_leads.py
